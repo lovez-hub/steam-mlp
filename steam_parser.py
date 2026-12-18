@@ -25,7 +25,7 @@ def get_json(url: str, retries: int = 5):
             wait = 90 if e.code in (429, 403) else 10
             print(f'HTTP {e.code} for {url}, sleep {wait}s', flush=True)
             time.sleep(wait)
-        except Exception as e:
+        except (OSError, ValueError) as e:
             print(f'{type(e).__name__}: {e} for {url}, sleep 10s', flush=True)
             time.sleep(10)
     return None
@@ -34,9 +34,11 @@ def get_json(url: str, retries: int = 5):
 def load_steamspy(pages: int) -> dict:
     done = {}
     if SPY_FILE.exists():
-        for line in SPY_FILE.open():
-            rec = json.loads(line)
-            done[rec['page']] = rec['data']
+        with SPY_FILE.open(encoding='utf-8') as file:
+            for line in file:
+                rec = json.loads(line)
+                if 0 <= rec['page'] < pages:
+                    done[rec['page']] = rec['data']
     for page in range(pages):
         if page in done:
             continue
@@ -44,7 +46,7 @@ def load_steamspy(pages: int) -> dict:
         data = get_json(f'https://steamspy.com/api.php?request=all&page={page}')
         if data:
             done[page] = data
-            with SPY_FILE.open('a') as f:
+            with SPY_FILE.open('a', encoding='utf-8') as f:
                 f.write(json.dumps({'page': page, 'data': data}) + '\n')
         if page != pages - 1:
             time.sleep(SPY_PAGE_DELAY)
@@ -54,13 +56,22 @@ def load_steamspy(pages: int) -> dict:
     return apps
 
 
-def main():
+def completed_ids(path: Path) -> set[int]:
+    if not path.exists():
+        return set()
+    with path.open(encoding='utf-8') as file:
+        return {r['appid'] for r in map(json.loads, file) if r.get('success') and r.get('data')}
+
+
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--pages', type=int, default=6)
     parser.add_argument('--n-games', type=int, default=1800)
     parser.add_argument('--min-reviews', type=int, default=100)
     parser.add_argument('--seed', type=int, default=42)
     args = parser.parse_args()
+    if min(args.pages, args.n_games, args.min_reviews) < 1:
+        parser.error('pages, n-games and min-reviews must be positive')
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     apps = load_steamspy(args.pages)
@@ -73,16 +84,17 @@ def main():
     random.Random(args.seed).shuffle(candidates)
     candidates = candidates[:args.n_games]
 
-    fetched = set()
-    if STORE_FILE.exists():
-        fetched = {json.loads(line)['appid'] for line in STORE_FILE.open()}
+    fetched = completed_ids(STORE_FILE)
 
     todo = [a for a in candidates if a not in fetched]
     print(f'to fetch: {len(todo)} (already have {len(fetched)})', flush=True)
     for i, appid in enumerate(todo):
         data = get_json(f'https://store.steampowered.com/api/appdetails?appids={appid}&l=english&cc=us')
         payload = (data or {}).get(str(appid), {})
-        with STORE_FILE.open('a') as f:
+        if not payload.get('success') or not payload.get('data'):
+            time.sleep(STORE_DELAY)
+            continue
+        with STORE_FILE.open('a', encoding='utf-8') as f:
             f.write(json.dumps({'appid': appid, 'success': payload.get('success', False),
                                 'data': payload.get('data')}) + '\n')
         if i % 50 == 0:

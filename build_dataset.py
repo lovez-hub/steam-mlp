@@ -1,6 +1,7 @@
 import html
 import json
 import re
+import tempfile
 from collections import Counter
 from pathlib import Path
 
@@ -31,7 +32,7 @@ def strip_html(text: str) -> str:
 
 
 def parse_size_gb(text: str, keyword_re: str):
-    m = re.search(keyword_re + r'[^0-9]{0,40}?(\d+(?:[.,]\d+)?)\s*(GB|MB|G|M|TB)', text, flags=re.I)
+    m = re.search(keyword_re + r'[^0-9]{0,40}?(\d+(?:[.,]\d+)?)\s*(GB|MB|G|M|TB)', text, flags=re.IGNORECASE)
     if not m:
         return np.nan
     value = float(m.group(1).replace(',', '.'))
@@ -67,19 +68,21 @@ def parse_release(date_str: str):
 
 def build() -> pd.DataFrame:
     spy = {}
-    for line in (RAW / 'steamspy_all.jsonl').open():
-        spy.update(json.loads(line)['data'])
+    with (RAW / 'steamspy_all.jsonl').open(encoding='utf-8') as file:
+        for record in map(json.loads, file):
+            spy.update(record['data'])
     publisher_counts = Counter(v.get('publisher', '') for v in spy.values())
     developer_counts = Counter(v.get('developer', '') for v in spy.values())
 
     rows = []
-    for line in (RAW / 'store_appdetails.jsonl').open():
-        rec = json.loads(line)
+    with (RAW / 'store_appdetails.jsonl').open(encoding='utf-8') as file:
+        records = {rec['appid']: rec for rec in map(json.loads, file) if rec.get('success') and rec.get('data')}
+    for rec in records.values():
         d = rec.get('data')
-        if not rec.get('success') or not d or d.get('type') != 'game':
+        if d.get('type') != 'game':
             continue
         s = spy.get(str(rec['appid']))
-        if s is None:
+        if s is None or s['positive'] + s['negative'] <= 0:
             continue
 
         genres = [g['description'] for g in d.get('genres', [])]
@@ -141,6 +144,11 @@ def build() -> pd.DataFrame:
 
 if __name__ == '__main__':
     df = build()
-    df.to_csv(OUT, index=False)
+    if df.empty:
+        raise ValueError('No valid games found. Existing dataset was not changed.')
+    with tempfile.TemporaryDirectory(dir=OUT.parent) as temp:
+        path = Path(temp) / OUT.name
+        df.to_csv(path, index=False)
+        path.replace(OUT)
     print(df.shape)
     print(df.head())

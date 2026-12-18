@@ -3,6 +3,7 @@ import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
+from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -11,7 +12,7 @@ DATA_YEAR = 2026
 DESC_KEYWORDS = {
     'kw_story': r'\bstory|narrative',
     'kw_open_world': r'open[- ]world',
-    'kw_roguelike': r'rogue[- ]?(like|lite)',
+    'kw_roguelike': r'rogue[- ]?(?:like|lite)',
     'kw_survival': r'\bsurviv',
     'kw_puzzle': r'\bpuzzle',
     'kw_horror': r'\bhorror|terrify|scary',
@@ -38,8 +39,15 @@ def pick_main_genre(genres: str) -> str:
 
 def add_features(df: pd.DataFrame, positive_threshold: float = 0.85) -> pd.DataFrame:
     df = df.copy()
-    n_reviews = df['positive'] + df['negative']
-    df['pos_ratio'] = df['positive'] / n_reviews
+    if not 0 <= positive_threshold <= 1:
+        raise ValueError('positive_threshold must be between 0 and 1')
+    counts = df[['positive', 'negative']].to_numpy(dtype=float)
+    if not np.isfinite(counts).all() or (counts < 0).any() or (counts % 1 != 0).any():
+        raise ValueError('Review counts must be non-negative integers')
+    n_reviews = counts.sum(axis=1)
+    if (n_reviews == 0).any():
+        raise ValueError('A game without reviews has no defined target')
+    df['pos_ratio'] = counts[:, 0] / n_reviews
     df['target'] = (df['pos_ratio'] >= positive_threshold).astype(int)
 
     release = pd.to_datetime(df['release_date'], errors='coerce')
@@ -59,14 +67,27 @@ def add_features(df: pd.DataFrame, positive_threshold: float = 0.85) -> pd.DataF
     df['main_genre'] = df['genres'].apply(pick_main_genre)
     genre_sets = df['genres'].fillna('').str.split(';').apply(set)
     for name, genre in GENRE_FLAGS.items():
-        df[name] = genre_sets.apply(lambda gs: int(genre in gs))
+        df[name] = genre_sets.apply(lambda gs, genre=genre: int(genre in gs))
 
     df['has_metacritic'] = df['metacritic'].notna().astype(int)
     df['n_platforms'] = 1 + df['has_mac'] + df['has_linux']
     return df
 
 
-class RareCategoryGrouper(BaseEstimator, TransformerMixin):
+def split_games(raw: pd.DataFrame, seed: int = 42) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    if raw['appid'].isna().any():
+        raise ValueError('Every game needs an appid')
+    games = add_features(raw.drop_duplicates('appid', keep='last'))
+    development, test = train_test_split(
+        games, test_size=0.2, stratify=games['target'], random_state=seed
+    )
+    train, validation = train_test_split(
+        development, test_size=0.25, stratify=development['target'], random_state=seed
+    )
+    return train, validation, test
+
+
+class RareCategoryGrouper(TransformerMixin, BaseEstimator):
     def __init__(self, min_count=20):
         self.min_count = min_count
 
@@ -85,7 +106,7 @@ class RareCategoryGrouper(BaseEstimator, TransformerMixin):
         return np.asarray(input_features if input_features is not None else list(self.keep_))
 
 
-class IQRClipper(BaseEstimator, TransformerMixin):
+class IQRClipper(TransformerMixin, BaseEstimator):
     def __init__(self, k=1.5):
         self.k = k
 
@@ -109,6 +130,13 @@ def log1p_frame(X):
 
 def make_preprocessor(numeric_cols, skewed_cols, binary_cols, categorical_cols, iqr_k=1.5):
     from sklearn.preprocessing import FunctionTransformer
+
+    columns = [*numeric_cols, *skewed_cols, *binary_cols, *categorical_cols]
+    forbidden = {'appid', 'positive', 'negative', 'n_reviews', 'pos_ratio', 'target'}.intersection(columns)
+    if forbidden:
+        raise ValueError(f'Excluded identifiers or target-derived features: {sorted(forbidden)}')
+    if len(set(columns)) != len(columns):
+        raise ValueError('Each feature may appear only once')
 
     skewed_pipe = Pipeline([
         ('impute', SimpleImputer(strategy='median', add_indicator=False)),

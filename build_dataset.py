@@ -1,5 +1,4 @@
 import html
-import json
 import re
 import tempfile
 from collections import Counter
@@ -7,6 +6,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from steam_parser import cached_records
 
 ROOT = Path(__file__).parent
 RAW = ROOT / 'data' / 'raw'
@@ -68,15 +69,14 @@ def parse_release(date_str: str):
 
 def build() -> pd.DataFrame:
     spy = {}
-    with (RAW / 'steamspy_all.jsonl').open(encoding='utf-8') as file:
-        for record in map(json.loads, file):
-            spy.update(record['data'])
+    for record in cached_records(RAW / 'steamspy_all.jsonl'):
+        spy.update(record['data'])
     publisher_counts = Counter(v.get('publisher', '') for v in spy.values())
     developer_counts = Counter(v.get('developer', '') for v in spy.values())
 
     rows = []
-    with (RAW / 'store_appdetails.jsonl').open(encoding='utf-8') as file:
-        records = {rec['appid']: rec for rec in map(json.loads, file) if rec.get('success') and rec.get('data')}
+    records = {rec['appid']: rec for rec in cached_records(RAW / 'store_appdetails.jsonl')
+               if rec.get('success') and rec.get('data')}
     for rec in records.values():
         d = rec.get('data')
         if d.get('type') != 'game':

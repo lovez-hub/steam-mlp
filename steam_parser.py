@@ -1,9 +1,11 @@
 import argparse
+import http.client
 import json
 import random
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 
 DATA_DIR = Path(__file__).parent / 'data' / 'raw'
@@ -23,22 +25,41 @@ def get_json(url: str, retries: int = 5):
                 return json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as e:
             wait = 90 if e.code in (429, 403) else 10
-            print(f'HTTP {e.code} for {url}, sleep {wait}s', flush=True)
-            time.sleep(wait)
-        except (OSError, ValueError) as e:
-            print(f'{type(e).__name__}: {e} for {url}, sleep 10s', flush=True)
-            time.sleep(10)
+            reason = f'HTTP {e.code}'
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            wait = 10
+            reason = f'{type(e).__name__}: {e}'
+        if attempt + 1 == retries:
+            print(f'{reason} for {url}, giving up', flush=True)
+            break
+        print(f'{reason} for {url}, sleep {wait}s', flush=True)
+        time.sleep(wait)
     return None
+
+
+def cached_records(path: Path, *, resume: bool = False) -> Iterator[dict]:
+    with path.open('r+b' if resume else 'rb') as cache:
+        for line in cache:
+            if line.endswith(b'\n'):
+                yield json.loads(line)
+                continue
+            try:
+                record = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                if resume:
+                    cache.truncate(cache.tell() - len(line))
+                return
+            if resume:
+                cache.write(b'\n')
+            yield record
 
 
 def load_steamspy(pages: int) -> dict:
     done = {}
     if SPY_FILE.exists():
-        with SPY_FILE.open(encoding='utf-8') as file:
-            for line in file:
-                rec = json.loads(line)
-                if 0 <= rec['page'] < pages:
-                    done[rec['page']] = rec['data']
+        for rec in cached_records(SPY_FILE, resume=True):
+            if 0 <= rec['page'] < pages:
+                done[rec['page']] = rec['data']
     for page in range(pages):
         if page in done:
             continue
@@ -59,8 +80,7 @@ def load_steamspy(pages: int) -> dict:
 def completed_ids(path: Path) -> set[int]:
     if not path.exists():
         return set()
-    with path.open(encoding='utf-8') as file:
-        return {r['appid'] for r in map(json.loads, file) if r.get('success') and r.get('data')}
+    return {r['appid'] for r in cached_records(path, resume=True) if r.get('success') and r.get('data')}
 
 
 def main() -> None:
